@@ -11,7 +11,8 @@ const CONFIG = {
     INFLUX_ORG: process.env.INFLUX_ORG,
     INFLUX_BUCKET: process.env.INFLUX_BUCKET,
     ENPHASE_POLL_INTERVAL: parseInt(process.env.ENPHASE_POLL_INTERVAL || '60000', 10),
-    ENPHASE_LOG_LEVEL: process.env.ENPHASE_LOG_LEVEL || 'info'
+    ENPHASE_LOG_LEVEL: process.env.ENPHASE_LOG_LEVEL || 'info',
+    ENPHASE_TOKEN_FILE: process.env.ENPHASE_TOKEN_FILE || 'enphase_token.json'
 };
 
 /**

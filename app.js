@@ -22,6 +22,11 @@ async function pollData() {
         logger.info('Data pushed to InfluxDB');
 
     } catch (error) {
+        // The failed login was already reported; skipped polls are not new errors
+        if (error.code === 'LOGIN_BACKOFF') {
+            logger.debug({ reason: error.message }, 'Skipping poll');
+            return;
+        }
         influx.logError('Polling Data', error);
     }
 }

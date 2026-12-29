@@ -32,6 +32,9 @@ Edit `.env` and fill in your details:
 | `INFLUX_BUCKET` | InfluxDB bucket for solar data |
 | `ENPHASE_POLL_INTERVAL` | Polling interval in ms (default: `60000`) |
 | `ENPHASE_LOG_LEVEL` | Log verbosity: `trace`/`debug`/`info`/`warn`/`error` (default: `info`) |
+| `ENPHASE_TOKEN_FILE` | Path of the cached access token (default: `enphase_token.json`) |
+
+After a failed cloud login the next attempt waits 1 minute, doubling on each further failure up to 1 hour. Restarting the app resets the delay.
 
 ## Running with Docker
 
@@ -45,9 +48,13 @@ docker build -t enphase-data-capture .
 docker run -d \
   --name enphase-capture \
   --env-file .env \
+  -e ENPHASE_TOKEN_FILE=/app/data/enphase_token.json \
+  -v enphase-data:/app/data \
   --restart unless-stopped \
   enphase-data-capture
 ```
+*The volume keeps the access token when the container is recreated, avoiding a new cloud login.*
+
 *Note: add `--net host` if your Envoy requires mDNS discovery that Docker bridge mode obscures.*
 
 ## Development

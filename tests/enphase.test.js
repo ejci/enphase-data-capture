@@ -136,4 +136,72 @@ describe('enphase.js', () => {
             mockParse.mockRestore();
         });
     });
+
+    describe('failed cloud login', () => {
+        const http401 = () => Object.assign(new Error('Request failed with status code 401'), { response: { status: 401 } });
+        let now;
+        let mockParse;
+
+        beforeEach(() => {
+            now = 0;
+            jest.spyOn(Date, 'now').mockImplementation(() => now);
+            const { Parser } = require('xml2js');
+            mockParse = jest.spyOn(Parser.prototype, 'parseStringPromise').mockResolvedValue({
+                envoy_info: { device: { sn: '123' } }
+            });
+            mockEnvoyGet.mockReset();
+            mockEnvoyGet.mockResolvedValue({ data: '<xml></xml>' });
+            axios.post.mockReset();
+            axios.post.mockRejectedValue(http401());
+        });
+
+        afterEach(() => {
+            jest.restoreAllMocks();
+            mockEnvoyGet.mockReset();
+            axios.post.mockReset();
+        });
+
+        test('names the failed step', async () => {
+            await expect(getInverterData()).rejects.toThrow('Enlighten cloud login failed');
+        });
+
+        test('names a failed token request', async () => {
+            axios.post.mockResolvedValueOnce({ data: { session_id: 'session' } });
+            await expect(getInverterData()).rejects.toThrow('Entrez token request failed');
+        });
+
+        test('doubles the delay up to one hour', async () => {
+            await expect(getInverterData()).rejects.toThrow('401');
+
+            let attempts = 1;
+            for (const minutes of [1, 2, 4, 8, 16, 32, 60, 60]) {
+                now += minutes * 60000 - 1;
+                await expect(getInverterData()).rejects.toMatchObject({ code: 'LOGIN_BACKOFF' });
+                expect(axios.post).toHaveBeenCalledTimes(attempts);
+
+                now += 1;
+                await expect(getInverterData()).rejects.toThrow('401');
+                expect(axios.post).toHaveBeenCalledTimes(++attempts);
+            }
+        });
+
+        test('resets the delay after a successful login', async () => {
+            await expect(getInverterData()).rejects.toThrow('401');
+
+            now += 60000;
+            axios.post.mockResolvedValueOnce({ data: { session_id: 'session' } });
+            axios.post.mockResolvedValueOnce({ data: 'new_token' });
+            await expect(acquireNewToken()).resolves.toBe('new_token');
+
+            await expect(getInverterData()).rejects.toThrow('401');
+            now += 60000;
+            await expect(getInverterData()).rejects.toThrow('401');
+        });
+
+        test('overlapping polls share one login attempt', async () => {
+            const results = await Promise.allSettled([getInverterData(), getInverterData()]);
+            expect(results.map(r => r.status)).toEqual(['rejected', 'rejected']);
+            expect(axios.post).toHaveBeenCalledTimes(1);
+        });
+    });
 });

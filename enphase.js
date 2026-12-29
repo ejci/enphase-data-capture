@@ -8,7 +8,13 @@ const CONFIG = require('./config');
 // Global State
 let envoySerial = null;
 let sessionToken = null;
-const TOKEN_FILE = 'enphase_token.json';
+let pendingToken = null; // Token acquisition in progress, shared between overlapping polls
+let loginFailures = 0;
+let nextLoginAt = 0;
+
+// Delay after a failed cloud login, doubled on every further failure
+const LOGIN_BACKOFF_MIN_MS = 60 * 1000;
+const LOGIN_BACKOFF_MAX_MS = 60 * 60 * 1000;
 
 // Axios Instance with ignored SSL for local Envoy
 const envoyClient = axios.create({
@@ -20,16 +26,16 @@ const envoyClient = axios.create({
 
 /**
  * Retrieves a valid authentication token.
- * It first attempts to load from the local cache file (`enphase_token.json`).
+ * It first attempts to load from the local cache file (`CONFIG.ENPHASE_TOKEN_FILE`).
  * If valid, it returns the cached token. If invalid or missing, it acquires a new one.
  * 
  * @returns {Promise<string>} The valid session token.
  */
 async function getValidToken() {
     // 1. Try to load from file
-    if (fs.existsSync(TOKEN_FILE)) {
+    if (fs.existsSync(CONFIG.ENPHASE_TOKEN_FILE)) {
         try {
-            const tokenData = JSON.parse(fs.readFileSync(TOKEN_FILE, 'utf8'));
+            const tokenData = JSON.parse(fs.readFileSync(CONFIG.ENPHASE_TOKEN_FILE, 'utf8'));
             // Check if valid against Envoy
             const isValid = await checkTokenValidity(tokenData);
             if (isValid) {
@@ -44,10 +50,39 @@ async function getValidToken() {
     }
 
     // 2. Login and get new token
+    if (Date.now() < nextLoginAt) {
+        const error = new Error(`Cloud login paused until ${new Date(nextLoginAt).toISOString()}`);
+        error.code = 'LOGIN_BACKOFF';
+        throw error;
+    }
+
     logger.info('Acquiring new token...');
     const newToken = await acquireNewToken();
-    fs.writeFileSync(TOKEN_FILE, JSON.stringify(newToken));
+
+    // A token that cannot be cached is still usable; failing here would force another login
+    try {
+        fs.writeFileSync(CONFIG.ENPHASE_TOKEN_FILE, JSON.stringify(newToken));
+    } catch (err) {
+        logger.warn({ err: err.message }, 'Could not write token file');
+    }
     return newToken;
+}
+
+/**
+ * Records a failed cloud authentication, delays the next attempt
+ * and names the failed step in the error message.
+ * 
+ * @param {string} step - The step that failed.
+ * @param {Error} error - The original error.
+ * @returns {Error} The same error, with the step added to its message.
+ */
+function cloudAuthFailed(step, error) {
+    loginFailures += 1;
+    const delayMs = Math.min(LOGIN_BACKOFF_MIN_MS * 2 ** (loginFailures - 1), LOGIN_BACKOFF_MAX_MS);
+    nextLoginAt = Date.now() + delayMs;
+    logger.warn({ step, loginFailures, retryInSeconds: delayMs / 1000 }, 'Cloud authentication failed, backing off');
+    error.message = `${step} failed: ${error.message}`;
+    return error;
 }
 
 /**
@@ -102,11 +137,16 @@ async function acquireNewToken() {
     loginData.append('user[password]', CONFIG.ENPHASE_PASSWORD);
 
     logger.info('Logging in to Enphase Enlighten...');
-    const loginResponse = await axios.post('https://enlighten.enphaseenergy.com/login/login.json?', loginData);
-    const responseData = loginResponse.data;
+    let responseData;
+    try {
+        const loginResponse = await axios.post('https://enlighten.enphaseenergy.com/login/login.json?', loginData);
+        responseData = loginResponse.data;
 
-    if (!responseData.session_id) {
-        throw new Error('Login failed: No session_id returned. Check credentials.');
+        if (!responseData.session_id) {
+            throw new Error('No session_id returned. Check credentials.');
+        }
+    } catch (error) {
+        throw cloudAuthFailed('Enlighten cloud login', error);
     }
 
     // 2. Get Token from Entrez
@@ -117,10 +157,18 @@ async function acquireNewToken() {
     };
 
     logger.info('Requesting token from Entrez...');
-    const tokenResponse = await axios.post('https://entrez.enphaseenergy.com/tokens', tokenPayload);
-    const token = tokenResponse.data;
+    let token;
+    try {
+        const tokenResponse = await axios.post('https://entrez.enphaseenergy.com/tokens', tokenPayload);
+        token = tokenResponse.data;
 
-    if (!token) throw new Error('Failed to retrieve token from Entrez');
+        if (!token) throw new Error('Empty response');
+    } catch (error) {
+        throw cloudAuthFailed('Entrez token request', error);
+    }
+
+    loginFailures = 0;
+    nextLoginAt = 0;
 
     return token;
 }
@@ -133,7 +181,8 @@ async function acquireNewToken() {
  */
 async function getInverterData() {
     if (!sessionToken) {
-        sessionToken = await getValidToken();
+        pendingToken = pendingToken || getValidToken().finally(() => { pendingToken = null; });
+        sessionToken = await pendingToken;
     }
 
     try {
@@ -153,6 +202,7 @@ async function getInverterData() {
             logger.warn('401 received from Envoy, clearing token for next retry');
             sessionToken = null;
         }
+        error.message = `Local Envoy request failed: ${error.message}`;
         throw error;
     }
 }
@@ -165,6 +215,9 @@ async function getInverterData() {
 function clearState() {
     envoySerial = null;
     sessionToken = null;
+    pendingToken = null;
+    loginFailures = 0;
+    nextLoginAt = 0;
 }
 
 module.exports = {
